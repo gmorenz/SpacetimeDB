@@ -1061,14 +1061,15 @@ impl ModuleSubscriptions {
             } else if let Some(unit) = guard.query(&hash_with_param) {
                 plans.push(unit);
             } else {
-                plans.push(Arc::new(
+                let compiled = Arc::new(
                     compile_query_with_hashes(&auth, &*mut_tx, sql, hash, hash_with_param).map_err(|err| {
                         DBError::WithSql {
                             error: Box::new(DBError::Other(err.into())),
                             sql: sql.into(),
                         }
                     })?,
-                ));
+                );
+                plans.push(compiled);
                 new_queries += 1;
             }
         }

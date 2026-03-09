@@ -343,10 +343,10 @@ impl SearchArguments {
 
         // Retain columns that no longer map to any search arguments
         params.retain(|(table_id, col_id, _)| {
-            self.args
-                .range((*table_id, *col_id, AlgebraicValue::Min)..=(*table_id, *col_id, AlgebraicValue::Max))
-                .next()
-                .is_none()
+            !self
+                .args
+                .keys()
+                .any(|(other_table_id, other_col_id, _)| other_table_id == table_id && other_col_id == col_id)
         });
 
         // Remove columns that no longer map to any search arguments
@@ -1230,16 +1230,21 @@ impl SubscriptionManager {
                 }
             }
         }
+        let v1_query_hashes = client_info
+            .v1_subscriptions
+            .values()
+            .flat_map(|query_hashes| query_hashes.iter().copied())
+            .collect::<HashSet<_>>();
+
         // This loop can be removed once v1 subscriptions are removed.
-        for query_hash in client_info.subscription_ref_count.keys() {
-            let Some(query_state) = self.queries.get_mut(query_hash) else {
-                // This can happen if they are cliented up in the v2 loop above.
+        for query_hash in v1_query_hashes {
+            let Some(query_state) = self.queries.get_mut(&query_hash) else {
+                // This can happen if they were cleaned up in the v2 loop above.
                 continue;
             };
             query_state.subscriptions.remove(client);
-            // This could happen twice for the same hash if a client has a duplicate, but that's fine. It is idepotent.
             if !query_state.has_subscribers() {
-                queries_to_remove.push(*query_hash);
+                queries_to_remove.push(query_hash);
                 SubscriptionManager::remove_query_from_tables(
                     &mut self.tables,
                     &mut self.join_edges,
@@ -1460,8 +1465,6 @@ impl SubscriptionManager {
             })
             .fold(FoldState::default(), |mut acc, (qstate, plan, _hash)| {
                 let table_name = plan.subscribed_table_name().clone();
-                // let subscriptions_for_query = qstate.v2_subscriptions
-
                 match eval_delta(tx, &mut acc.metrics, plan) {
                     Err(err) => {
                         tracing::error!(
@@ -2377,6 +2380,56 @@ mod tests {
             .v2_subscriptions
             .contains(&(client_id, ws_v2::QuerySetId::new(2))));
         assert_eq!(subscriptions.clients[&client_id].subscription_ref_count[&hash], 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_remove_all_subscriptions_v2_keeps_shared_indexes() -> ResultTest<()> {
+        let db = TestDB::durable()?;
+
+        let table_id = db.create_table_for_test("t", &[("a", AlgebraicType::U8)], &[0.into()])?;
+        let plan0 = compile_plan(&db, "select * from t where a = 0")?;
+        let plan1 = compile_plan(&db, "select * from t where a = 1")?;
+
+        let plan0_indexes = plan0.index_ids().collect::<Vec<_>>();
+        let plan1_indexes = plan1.index_ids().collect::<Vec<_>>();
+        assert_eq!(plan0_indexes, plan1_indexes);
+        assert_eq!(plan0_indexes.len(), 1);
+        let index_id = plan0_indexes[0].1;
+
+        let client0 = Arc::new(client(0, &db));
+        let client1 = Arc::new(client(1, &db));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _rt = runtime.enter();
+
+        let mut subscriptions = SubscriptionManager::for_test_without_metrics();
+        subscriptions.add_subscription_v2(client0.clone(), vec![plan0.clone()], ws_v2::QuerySetId::new(1))?;
+        subscriptions.add_subscription_v2(client1.clone(), vec![plan1.clone()], ws_v2::QuerySetId::new(1))?;
+
+        assert!(subscriptions.table_has_search_param(table_id, ColId(0)));
+        assert!(subscriptions.query_has_search_arg(plan1.hash, table_id, ColId(0), AlgebraicValue::U8(1)));
+        assert_eq!(
+            subscriptions
+                .index_ids_for_subscriptions()
+                .index_ids_for_table(table_id)
+                .collect::<Vec<_>>(),
+            vec![index_id]
+        );
+
+        let client0_id = (client0.id.identity, client0.id.connection_id);
+        subscriptions.remove_all_subscriptions(&client0_id);
+
+        assert!(subscriptions.table_has_search_param(table_id, ColId(0)));
+        assert!(subscriptions.query_has_search_arg(plan1.hash, table_id, ColId(0), AlgebraicValue::U8(1)));
+        assert_eq!(
+            subscriptions
+                .index_ids_for_subscriptions()
+                .index_ids_for_table(table_id)
+                .collect::<Vec<_>>(),
+            vec![index_id]
+        );
 
         Ok(())
     }
